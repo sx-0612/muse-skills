@@ -1,0 +1,221 @@
+package http
+
+import (
+	"net/http"
+
+	"github.com/yincongcyincong/MuseBot/db"
+	"github.com/yincongcyincong/MuseBot/logger"
+	"github.com/yincongcyincong/MuseBot/param"
+	"github.com/yincongcyincong/MuseBot/robot"
+	"github.com/yincongcyincong/MuseBot/utils"
+)
+
+type CronRequest struct {
+	ID       int64  `json:"id"`
+	CronName string `json:"cron_name"`
+	CronSpec string `json:"cron_spec"`
+	TargetID string `json:"target_id"`
+	GroupID  string `json:"group_id"`
+	Command  string `json:"command"`
+	Prompt   string `json:"prompt"`
+	Type     string `json:"type"`
+	CreateBy string `json:"create_by"`
+}
+
+func loadCron(w http.ResponseWriter, r *http.Request, id int64) *db.Cron {
+	c, err := db.GetCronByID(id)
+	if err != nil {
+		logger.ErrorCtx(r.Context(), "get cron task error", "err", err)
+		utils.Failure(r.Context(), w, r, param.CodeDBQueryFail, param.MsgDBQueryFail, err)
+		return nil
+	}
+	return c
+}
+
+func scheduleCron(w http.ResponseWriter, r *http.Request, c *db.Cron) bool {
+	if err := robot.AddCron(c); err != nil {
+		logger.ErrorCtx(r.Context(), "add cron error", "err", err)
+		utils.Failure(r.Context(), w, r, param.CodeServerFail, param.MsgServerFail, err)
+		return false
+	}
+	return true
+}
+
+func CreateCron(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	req := &CronRequest{}
+	if !readJSON(w, r, req) {
+		return
+	}
+
+	if req.CronName == "" || req.CronSpec == "" {
+		utils.Failure(ctx, w, r, param.CodeParamError, "CronName and CronSpec are required", nil)
+		return
+	}
+
+	id, err := db.InsertCron(req.CronName, req.CronSpec, req.TargetID, req.GroupID, req.Command,
+		req.Prompt, req.Type, req.CreateBy)
+	if err != nil {
+		logger.ErrorCtx(ctx, "insert cron error", "err", err)
+		utils.Failure(ctx, w, r, param.CodeDBWriteFail, param.MsgDBWriteFail, err)
+		return
+	}
+
+	cronInfo := loadCron(w, r, id)
+	if cronInfo == nil {
+		return
+	}
+
+	if cronInfo.Status == 1 && cronInfo.TargetID != "" && robot.CronReady(cronInfo) {
+		if !scheduleCron(w, r, cronInfo) {
+			return
+		}
+	}
+
+	utils.Success(ctx, w, r, map[string]int64{"id": id})
+}
+
+func UpdateCron(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	req := &CronRequest{}
+	if !readJSON(w, r, req) {
+		return
+	}
+
+	if req.ID == 0 {
+		utils.Failure(ctx, w, r, param.CodeParamError, "ID is required for update", nil)
+		return
+	}
+
+	err := db.UpdateCron(req.ID, req.CronName, req.CronSpec, req.TargetID, req.GroupID, req.Command, req.Prompt, req.Type)
+	if err != nil {
+		logger.ErrorCtx(ctx, "update cron error", "err", err)
+		utils.Failure(ctx, w, r, param.CodeDBWriteFail, param.MsgDBWriteFail, err)
+		return
+	}
+
+	cronInfo := loadCron(w, r, req.ID)
+	if cronInfo == nil {
+		return
+	}
+
+	if cronInfo.Status == 1 && robot.CronReady(cronInfo) {
+		robot.RemoveCronSchedule(cronInfo)
+		if !scheduleCron(w, r, cronInfo) {
+			return
+		}
+	}
+
+	utils.Success(ctx, w, r, nil)
+}
+
+func UpdateCronStatus(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	req := readStatusChange(w, r)
+	if req == nil {
+		return
+	}
+
+	cronInfo := loadCron(w, r, req.ID)
+	if cronInfo == nil {
+		return
+	}
+
+	if cronInfo.Status == req.Status {
+		utils.Success(ctx, w, r, nil)
+		return
+	}
+
+	err := db.UpdateCronStatus(req.ID, req.Status)
+	if err != nil {
+		logger.ErrorCtx(ctx, "update cron status error", "err", err)
+		utils.Failure(ctx, w, r, param.CodeDBWriteFail, param.MsgDBWriteFail, err)
+		return
+	}
+
+	if robot.CronReady(cronInfo) {
+		if req.Status == 0 {
+			robot.RemoveCronSchedule(cronInfo)
+		} else if !scheduleCron(w, r, cronInfo) {
+			return
+		}
+	}
+
+	utils.Success(ctx, w, r, nil)
+}
+
+func DeleteCron(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := readDeleteID(w, r)
+	if id == 0 {
+		return
+	}
+
+	cronInfo := loadCron(w, r, id)
+	if cronInfo == nil {
+		return
+	}
+
+	err := db.DeleteCronByID(id)
+	if err != nil {
+		logger.ErrorCtx(ctx, "delete cron error", "err", err)
+		utils.Failure(ctx, w, r, param.CodeDBWriteFail, param.MsgDBWriteFail, err)
+		return
+	}
+
+	if cronInfo.Status == 1 && robot.CronReady(cronInfo) {
+		robot.RemoveCronSchedule(cronInfo)
+	}
+
+	utils.Success(ctx, w, r, nil)
+}
+
+func GetCronByID(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if !parseForm(w, r) {
+		return
+	}
+
+	id := utils.ParseInt(r.FormValue("id"))
+	if id == 0 {
+		utils.Failure(ctx, w, r, param.CodeParamError, "ID is required", nil)
+		return
+	}
+
+	cronTask := loadCron(w, r, int64(id))
+	if cronTask == nil {
+		return
+	}
+
+	utils.Success(ctx, w, r, cronTask)
+}
+
+func GetCrons(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if !parseForm(w, r) {
+		return
+	}
+	page := utils.ParseInt(r.FormValue("page"))
+	pageSize := utils.ParseInt(r.FormValue("page_size"))
+	name := r.FormValue("name")
+
+	cronTasks, err := db.GetCronsByPage(page, pageSize, name, "")
+	if err != nil {
+		logger.ErrorCtx(ctx, "get cron tasks error", "err", err)
+		utils.Failure(ctx, w, r, param.CodeDBQueryFail, param.MsgDBQueryFail, err)
+		return
+	}
+
+	total, err := db.GetCronsCount(name)
+	if err != nil {
+		logger.ErrorCtx(ctx, "get cron tasks count error", "err", err)
+		utils.Failure(ctx, w, r, param.CodeDBQueryFail, param.MsgDBQueryFail, err)
+		return
+	}
+
+	result := map[string]interface{}{
+		"list":  cronTasks,
+		"total": total,
+	}
+	utils.Success(ctx, w, r, result)
+}

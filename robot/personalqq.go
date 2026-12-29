@@ -1,0 +1,373 @@
+package robot
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/json-iterator/go"
+	"github.com/json-iterator/go/extra"
+	"github.com/yincongcyincong/MuseBot/conf"
+	"github.com/yincongcyincong/MuseBot/i18n"
+	"github.com/yincongcyincong/MuseBot/logger"
+	"github.com/yincongcyincong/MuseBot/param"
+	"github.com/yincongcyincong/MuseBot/utils"
+)
+
+func init() {
+	extra.RegisterFuzzyDecoders()
+}
+
+type QQMessage struct {
+	Font          int           `json:"font"`
+	GroupId       string        `json:"group_id"`
+	Message       []MessageItem `json:"message"`
+	MessageFormat string        `json:"message_format"`
+	MessageID     string        `json:"message_id"`
+	MessageSeq    int64         `json:"message_seq"`
+	MessageType   string        `json:"message_type"`
+	PostType      string        `json:"post_type"`
+	Raw           RawMessage    `json:"raw"`
+	RawMessage    string        `json:"raw_message"`
+	RealID        int64         `json:"real_id"`
+	RealSeq       string        `json:"real_seq"`
+	SelfID        string        `json:"self_id"`
+	Sender        SenderInfo    `json:"sender"`
+	SubType       string        `json:"sub_type"`
+	TargetID      int64         `json:"target_id"`
+	Time          int64         `json:"time"`
+	UserID        string        `json:"user_id"`
+}
+
+type MessageItem struct {
+	Data MessageItemData `json:"data"`
+	Type string          `json:"type"`
+}
+
+type MessageItemData struct {
+	Text     string `json:"text"`
+	Url      string `json:"url"`
+	QQ       string `json:"qq"`
+	FileName string `json:"file_name"`
+}
+
+type SenderInfo struct {
+	Card     string `json:"card"`
+	Nickname string `json:"nickname"`
+	UserID   string `json:"user_id"`
+}
+
+type RawMessage struct {
+	ID             int64     `json:"id"`
+	MsgID          string    `json:"msgId"`
+	MsgSeq         string    `json:"msgSeq"`
+	MsgTime        string    `json:"msgTime"`
+	MsgType        int       `json:"msgType"`
+	SubMsgType     int       `json:"subMsgType"`
+	PeerUin        string    `json:"peerUin"`
+	SenderUin      string    `json:"senderUin"`
+	SenderUid      string    `json:"senderUid"`
+	PeerUid        string    `json:"peerUid"`
+	ClientSeq      string    `json:"clientSeq"`
+	MsgRandom      string    `json:"msgRandom"`
+	SendStatus     int       `json:"sendStatus"`
+	SendType       int       `json:"sendType"`
+	ChatType       int       `json:"chatType"`
+	IsOnlineMsg    bool      `json:"isOnlineMsg"`
+	IsImportMsg    bool      `json:"isImportMsg"`
+	SourceType     int       `json:"sourceType"`
+	FromAppID      string    `json:"fromAppid"`
+	FromUid        string    `json:"fromUid"`
+	PeerName       string    `json:"peerName"`
+	SendNickName   string    `json:"sendNickName"`
+	SendMemberName string    `json:"sendMemberName"`
+	SendRemarkName string    `json:"sendRemarkName"`
+	Elements       []Element `json:"elements"`
+}
+
+type Element struct {
+	ElementID   string       `json:"elementId"`
+	ElementType int          `json:"elementType"`
+	TextElement *TextElement `json:"textElement,omitempty"`
+}
+
+type TextElement struct {
+	Content string `json:"content"`
+}
+
+type PersonalQQRobot struct {
+	Msg   *QQMessage
+	Robot *RobotInfo
+	Ctx   context.Context
+
+	OriginPrompt string
+	baseRobot
+}
+
+func NewPersonalQQRobot(ctx context.Context, msgContent []byte) *PersonalQQRobot {
+	msg := new(QQMessage)
+	err := jsoniter.ConfigCompatibleWithStandardLibrary.Unmarshal(msgContent, msg)
+	if err != nil {
+		logger.ErrorCtx(ctx, "Unmarshal QQMessage error", "error", err)
+		return nil
+	}
+
+	q := &PersonalQQRobot{
+		Msg: msg,
+		Ctx: ctx,
+	}
+	q.UserName = msg.Sender.Nickname
+
+	q.Robot = NewRobot(WithRobot(q))
+	return q
+}
+
+func (q *PersonalQQRobot) checkValid() bool {
+	if q.Msg.Message == nil {
+		return false
+	}
+
+	atBot, err := q.GetMessageContent()
+	if err != nil {
+		logger.ErrorCtx(q.Ctx, "get message content error", "err", err)
+		return false
+	}
+
+	if q.Robot.cs.SkipCheck {
+		return true
+	}
+
+	if !atBot && q.Msg.MessageType == "group" {
+		return false
+	}
+
+	return true
+}
+
+func (q *PersonalQQRobot) getMsgContent() string {
+	return q.Command
+}
+
+func (q *PersonalQQRobot) requestLLM(content string) {
+	if !strings.Contains(content, "/") && !strings.Contains(content, "$") && q.Prompt == "" {
+		q.Prompt = content
+	}
+	q.Robot.ExecCmd(content, q.sendChatMessage, nil, nil)
+}
+
+func (q *PersonalQQRobot) sendImg() {
+	q.Robot.TalkingPreCheck(func() {
+		q.Robot.generateMedia(q, mediaImage)
+	})
+}
+
+func (q *PersonalQQRobot) sendVideo() {
+	q.Robot.TalkingPreCheck(func() {
+		q.Robot.generateMedia(q, mediaVideo)
+	})
+}
+
+func (q *PersonalQQRobot) sendChatMessage() {
+	q.Robot.TalkingPreCheck(func() {
+		q.executeLLM()
+	})
+
+}
+
+func (q *PersonalQQRobot) executeLLM() {
+	q.Robot.runLLM(q, "mp3", false)
+}
+
+func (*PersonalQQRobot) platform() string { return param.PersonalQQ }
+
+func (q *PersonalQQRobot) messageIDs() (chatID, msgID, userID string) {
+	return q.Msg.Raw.PeerUid, q.Msg.MessageID, q.Msg.UserID
+}
+
+func (q *PersonalQQRobot) sendReply(ctx context.Context, out outgoingMessage) string {
+	msgId, err := q.SendMsg(out.text, nil, nil, nil)
+	if err != nil {
+		logger.ErrorCtx(ctx, "send msg fail", "err", err)
+		return ""
+	}
+	return msgId
+}
+
+func (q *PersonalQQRobot) getPerMsgLen() int {
+	return 1800
+}
+
+type OneBotResult struct {
+	MessageID string `json:"message_id"`
+	Status    string `json:"status"`
+}
+
+func (q *PersonalQQRobot) SendMsg(txt string, image []byte, video []byte, voice []byte) (string, error) {
+	_, msgId, userId := q.Robot.GetChatIdAndMsgIdAndUserID()
+
+	msgArray := []map[string]interface{}{}
+
+	if txt != "" {
+		if msgId != "" {
+			msgArray = append(msgArray, map[string]interface{}{
+				"type": "reply",
+				"data": map[string]string{"id": msgId},
+			})
+		}
+
+		msgArray = append(msgArray, map[string]interface{}{
+			"type": "text",
+			"data": map[string]string{"text": txt},
+		})
+	}
+
+	if len(image) > 0 {
+		if msgId != "" {
+			msgArray = append(msgArray, map[string]interface{}{
+				"type": "reply",
+				"data": map[string]string{"id": msgId},
+			})
+		}
+
+		encoded := "base64://" + base64.StdEncoding.EncodeToString(image)
+		msgArray = append(msgArray, map[string]interface{}{
+			"type": "image",
+			"data": map[string]string{"file": encoded},
+		})
+	}
+
+	if len(video) > 0 {
+		encoded := "base64://" + base64.StdEncoding.EncodeToString(video)
+		msgArray = append(msgArray, map[string]interface{}{
+			"type": "video",
+			"data": map[string]string{"file": encoded},
+		})
+	}
+
+	if len(voice) > 0 {
+		encoded := "base64://" + base64.StdEncoding.EncodeToString(voice)
+		msgArray = append(msgArray, map[string]interface{}{
+			"type": "record",
+			"data": map[string]string{"file": encoded},
+		})
+	}
+
+	if len(msgArray) == 0 {
+		return "", fmt.Errorf("no content")
+	}
+
+	payload := map[string]interface{}{
+		"message": msgArray,
+	}
+	path := "/send_private_msg"
+	if q.Msg.MessageType == "group" {
+		path = "/send_group_msg"
+		payload["group_id"] = q.Msg.GroupId
+	} else {
+		payload["user_id"] = userId
+	}
+
+	data, _ := json.Marshal(payload)
+	req, _ := http.NewRequest("POST", strings.TrimRight(conf.BaseConfInfo.QQOneBotHttpServer, "/")+
+		path, bytes.NewBuffer(data))
+	req.Header.Set("Content-Type", "application/json")
+	if conf.BaseConfInfo.QQOneBotSendToken != "" {
+		req.Header.Set("Authorization", "Bearer "+conf.BaseConfInfo.QQOneBotSendToken)
+	}
+
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		logger.ErrorCtx(q.Ctx, "send message failed", "err", err, "req", payload)
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	result := new(OneBotResult)
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		logger.ErrorCtx(q.Ctx, "send message failed", "err", err, "req", payload)
+		return "", err
+	}
+
+	if result.Status != "ok" && result.MessageID == "" {
+		logger.ErrorCtx(q.Ctx, "send message failed", "err", err, "req", data, "result", result)
+		return "", fmt.Errorf("send fail: %v", result)
+	}
+
+	return result.MessageID, nil
+}
+
+func (q *PersonalQQRobot) sendMedia(media []byte, contentType, sType string) error {
+	if sType == "image" {
+		_, err := q.SendMsg("", media, nil, nil)
+		return err
+	} else {
+		_, err := q.SendMsg("", nil, media, nil)
+		return err
+	}
+}
+
+func (q *PersonalQQRobot) GetMessageContent() (bool, error) {
+	var err error
+	prompt := ""
+	isAt := false
+	for _, v := range q.Msg.Message {
+		switch v.Type {
+		case "text":
+			prompt += v.Data.Text
+			q.Command, q.Prompt = ParseCommand(prompt)
+		case "image":
+			q.ImageContent, err = utils.DownloadFile(v.Data.Url)
+			if err != nil {
+				return false, err
+			}
+		case "file":
+			if v.Data.Url == "" {
+				continue
+			}
+			docContent, err := utils.DownloadFile(v.Data.Url)
+			if err != nil {
+				return false, err
+			}
+			fileName := v.Data.FileName
+			if fileName == "" {
+				fileName = "doc" + utils.DetectDocumentType("", docContent)
+			}
+			if utils.DetectDocumentType(fileName, docContent) == "" {
+				logger.WarnCtx(q.Robot.Ctx, "unsupported document type", "fileName", fileName)
+				chatId, msgId, _ := q.Robot.GetChatIdAndMsgIdAndUserID()
+				q.Robot.SendMsg(chatId, i18n.GetMessage("doc_unsupported_type",
+					map[string]interface{}{"file_name": fileName}), msgId, "", nil)
+				continue
+			}
+			q.DocContent = &param.DocInfo{FileName: fileName, Content: docContent}
+		case "record":
+			q.AudioContent, err = utils.DownloadFile(v.Data.Url)
+			if err != nil {
+				return false, err
+			}
+			q.Prompt, err = q.Robot.GetAudioContent(q.AudioContent)
+			if err != nil {
+				logger.WarnCtx(q.Robot.Ctx, "generate text from audio failed", "err", err)
+				return false, err
+			}
+		case "at":
+			isAt = v.Data.QQ == q.Msg.SelfID
+		}
+	}
+	if q.Command == "" && q.Prompt == "" && q.ImageContent == nil && q.AudioContent == nil && q.DocContent == nil {
+		return false, fmt.Errorf("no content")
+	}
+
+	return isAt, nil
+}
+
+func (q *PersonalQQRobot) sendVoiceContent(voiceContent []byte, duration int) error {
+	_, err := q.SendMsg("", nil, nil, voiceContent)
+	return err
+}

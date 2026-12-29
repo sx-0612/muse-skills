@@ -1,0 +1,86 @@
+name: MuseBot CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libopus-dev
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: 1.26
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Install Dependencies
+        run: go mod download
+
+      - name: Check go.mod tidiness
+        run: |
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+
+      - name: Check Formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::These files are not gofmt-clean:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Check i18n parity
+        run: |
+          python3 - <<'EOF'
+          import json, sys
+          langs = ["en", "zh", "ru"]
+          keys = {}
+          for lang in langs:
+              with open(f"conf/i18n/i18n.{lang}.json") as f:
+                  keys[lang] = set(json.load(f))
+          ok = True
+          for lang in langs[1:]:
+              missing = keys["en"] - keys[lang]
+              extra = keys[lang] - keys["en"]
+              if missing or extra:
+                  ok = False
+                  print(f"i18n.{lang}.json mismatch: missing={sorted(missing)} extra={sorted(extra)}")
+          if not ok:
+              sys.exit(1)
+          print(f"i18n parity ok ({len(keys['en'])} keys)")
+          EOF
+
+      - name: Run Tests
+        run: go test -race -count=1 ./...
+
+      - name: Build
+        run: |
+          mkdir -p ./bin
+          go build -o ./bin/MuseBot .
+          go build -o ./bin/MuseBot-admin ./admin

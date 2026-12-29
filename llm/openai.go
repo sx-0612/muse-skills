@@ -1,0 +1,418 @@
+package llm
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"time"
+
+	"github.com/sashabaranov/go-openai"
+	"github.com/yincongcyincong/MuseBot/conf"
+	"github.com/yincongcyincong/MuseBot/db"
+	"github.com/yincongcyincong/MuseBot/logger"
+	"github.com/yincongcyincong/MuseBot/metrics"
+	"github.com/yincongcyincong/MuseBot/param"
+	"github.com/yincongcyincong/MuseBot/utils"
+)
+
+type OpenAIReq struct {
+	Tools      LLMToolState
+	OpenAIMsgs []openai.ChatCompletionMessage
+}
+
+func (d *OpenAIReq) GetModel(l *LLM) {
+	if l.modelOverride != "" {
+		l.Model = l.modelOverride
+		return
+	}
+
+	userInfo := db.GetCtxUserInfo(l.Ctx)
+	var llmConf *param.LLMConfig
+	model := ""
+	if userInfo != nil {
+		llmConf = userInfo.LLMConfigRaw
+		if userInfo.LLMConfigRaw != nil {
+			model = userInfo.LLMConfigRaw.TxtModel
+		}
+	}
+
+	txtType := utils.GetTxtType(llmConf)
+	l.Model = utils.GetUsingTxtModel(txtType, model)
+	if l.Model == "" {
+		l.Model = utils.GetTxtModel(txtType)
+	}
+}
+
+func (d *OpenAIReq) Send(ctx context.Context, l *LLM) error {
+	_, err := d.Tools.runRounds(ctx, l, d.stream, d.appendToolResult)
+	return err
+}
+
+func (d *OpenAIReq) SyncSend(ctx context.Context, l *LLM) (string, error) {
+	return d.Tools.runRounds(ctx, l, d.complete, d.appendToolResult)
+}
+
+func (d *OpenAIReq) stream(ctx context.Context, l *LLM) (string, bool, error) {
+	start := time.Now()
+
+	client := GetOpenAIClientForType(l.txtProviderType())
+	request := d.request(l)
+	request.Stream = true
+	request.StreamOptions = &openai.StreamOptions{IncludeUsage: true}
+	stream, err := retryLLMRequest(l, "stream", func() (*openai.ChatCompletionStream, error) {
+		return client.CreateChatCompletionStream(ctx, request)
+	})
+	if err != nil {
+		return "", false, err
+	}
+	defer stream.Close()
+
+	replay, err := d.Tools.streamRound(ctx, l, start, func() (LLMStreamChunk, error) {
+		response, err := stream.Recv()
+		if err != nil {
+			return LLMStreamChunk{}, err
+		}
+		chunk := LLMStreamChunk{}
+		for _, choice := range response.Choices {
+			chunk.Content += choice.Delta.Content
+			chunk.ToolCalls = append(chunk.ToolCalls, normalizeOpenAIToolCalls(choice.Delta.ToolCalls)...)
+		}
+		if response.Usage != nil {
+			chunk.Usage = tokenUsage{Prompt: response.Usage.PromptTokens, Completion: response.Usage.CompletionTokens, Total: response.Usage.TotalTokens}
+			chunk.HasUsage = true
+		}
+		return chunk, nil
+	})
+	if replay {
+		d.OpenAIMsgs = append(d.OpenAIMsgs, openai.ChatCompletionMessage{
+			Role: openai.ChatMessageRoleAssistant, Content: l.WholeContent, ToolCalls: openAIToolCalls(d.Tools.Calls),
+		})
+	}
+	return "", replay, err
+}
+
+func (d *OpenAIReq) request(l *LLM) openai.ChatCompletionRequest {
+	request := openai.ChatCompletionRequest{
+		Model:    l.Model,
+		Tools:    l.OpenAITools,
+		Messages: d.OpenAIMsgs,
+	}
+
+	currentLLMSamplingOptions().applyToOpenAI(&request)
+	sanitizeOpenAISamplingParams(&request)
+	return request
+}
+
+func (d *OpenAIReq) complete(ctx context.Context, l *LLM) (string, bool, error) {
+	start := time.Now()
+
+	client := GetOpenAIClientForType(l.txtProviderType())
+	request := d.request(l)
+	response, err := retryLLMRequest(l, "sync", func() (openai.ChatCompletionResponse, error) {
+		return client.CreateChatCompletion(ctx, request)
+	})
+	if err != nil {
+		return "", false, err
+	}
+
+	if err := l.recordCompletion(start, len(response.Choices), tokenUsage{
+		Prompt: response.Usage.PromptTokens, Completion: response.Usage.CompletionTokens, Total: response.Usage.TotalTokens,
+	}); err != nil {
+		return "", false, err
+	}
+	message := response.Choices[0].Message
+	calls := normalizeOpenAIToolCalls(message.ToolCalls)
+	if len(calls) == 0 {
+		inline, remaining := parseXMLToolCalls(message.Content)
+		if len(inline) == 0 {
+			return message.Content, false, nil
+		}
+		logger.InfoCtx(l.Ctx, "inline tool_call blocks adopted", "count", len(inline))
+		calls = inline
+		message.Content = remaining
+		message.ToolCalls = openAIToolCalls(calls)
+	}
+	d.OpenAIMsgs = append(d.OpenAIMsgs, openai.ChatCompletionMessage{
+		Role: openai.ChatMessageRoleAssistant, Content: message.Content, ToolCalls: message.ToolCalls,
+	})
+	return d.Tools.completeCalls(ctx, l, calls)
+}
+
+func (d *OpenAIReq) GetImageMessage(images [][]byte, msg string) {
+	multiContent := []openai.ChatMessagePart{
+		{
+			Type: openai.ChatMessagePartTypeText,
+			Text: msg,
+		},
+	}
+	for _, image := range images {
+		multiContent = append(multiContent, openai.ChatMessagePart{
+			Type: openai.ChatMessagePartTypeImageURL,
+			ImageURL: &openai.ChatMessageImageURL{
+				URL: "data:image/" + utils.DetectImageFormat(image) + ";base64," + base64.StdEncoding.EncodeToString(image),
+			},
+		})
+	}
+
+	d.OpenAIMsgs = append(d.OpenAIMsgs, openai.ChatCompletionMessage{
+		Role:         openai.ChatMessageRoleUser,
+		MultiContent: multiContent,
+	})
+}
+
+func (d *OpenAIReq) AppendMessages(client LLMClient) {
+	if len(d.OpenAIMsgs) == 0 {
+		d.OpenAIMsgs = make([]openai.ChatCompletionMessage, 0)
+	}
+
+	d.OpenAIMsgs = append(d.OpenAIMsgs, client.(*OpenAIReq).OpenAIMsgs...)
+}
+
+func (d *OpenAIReq) GetMessage(role, msg string) {
+	d.OpenAIMsgs = append(d.OpenAIMsgs, openai.ChatCompletionMessage{
+		Role:    role,
+		Content: msg,
+	})
+}
+
+func openAIToolCalls(calls []LLMToolCall) []openai.ToolCall {
+	toolCalls := make([]openai.ToolCall, 0, len(calls))
+	for _, call := range calls {
+		toolCalls = append(toolCalls, openai.ToolCall{
+			ID:   call.ID,
+			Type: openai.ToolType(call.Type),
+			Function: openai.FunctionCall{
+				Name:      call.Name,
+				Arguments: call.Arguments,
+			},
+		})
+	}
+	return toolCalls
+}
+
+func normalizeOpenAIToolCalls(calls []openai.ToolCall) []LLMToolCall {
+	toolCalls := make([]LLMToolCall, 0, len(calls))
+	for _, call := range calls {
+		index := -1
+		if call.Index != nil {
+			index = *call.Index
+		}
+		toolCalls = append(toolCalls, LLMToolCall{
+			Index:     index,
+			ID:        call.ID,
+			Name:      call.Function.Name,
+			Type:      string(call.Type),
+			Arguments: call.Function.Arguments,
+		})
+	}
+	return toolCalls
+}
+
+func (d *OpenAIReq) appendToolResult(result LLMToolResult) {
+	d.OpenAIMsgs = append(d.OpenAIMsgs, openai.ChatCompletionMessage{
+		Role: openai.ChatMessageRoleTool, Content: result.Content, ToolCallID: result.ID,
+	})
+}
+
+func GenerateOpenAIImg(ctx context.Context, prompt string, imageContent []byte) ([]byte, int, error) {
+	client := GetOpenAIClient(ctx, "img")
+
+	start := time.Now()
+	llmConfig := db.GetCtxUserInfo(ctx).LLMConfigRaw
+	mediaType := utils.GetImgType(llmConfig)
+	model := utils.GetUsingImgModel(mediaType, llmConfig.ImgModel)
+	metrics.APIRequestCount.WithLabelValues(model).Inc()
+
+	respUrl, err := retryRequest(ctx, func() (openai.ImageResponse, error) {
+		if len(imageContent) == 0 {
+			return client.CreateImage(ctx, openai.ImageRequest{
+				Prompt:         prompt,
+				Model:          model,
+				Size:           conf.PhotoConfInfo.OpenAIImageSize,
+				N:              1,
+				Style:          conf.PhotoConfInfo.OpenAIImageStyle,
+				ResponseFormat: "b64_json",
+			})
+		}
+
+		imageFile, err := utils.ConvertToPNGFile(imageContent)
+		if err != nil {
+			logger.ErrorCtx(ctx, "failed to create temp file:", err)
+			return openai.ImageResponse{}, err
+		}
+		defer os.Remove(imageFile.Name())
+		defer imageFile.Close()
+
+		return client.CreateEditImage(ctx, openai.ImageEditRequest{
+			Image:          imageFile,
+			Prompt:         prompt,
+			Model:          model,
+			N:              1,
+			Size:           conf.PhotoConfInfo.OpenAIImageSize,
+			ResponseFormat: "b64_json",
+		})
+	})
+
+	if err != nil {
+		logger.ErrorCtx(ctx, "CreateImage error", "err", err)
+		return nil, 0, fmt.Errorf("CreateImage error: %v", err)
+	}
+
+	metrics.APIRequestDuration.WithLabelValues(model).Observe(time.Since(start).Seconds())
+
+	if len(respUrl.Data) == 0 {
+		logger.ErrorCtx(ctx, "response is emtpy", "response", respUrl)
+		return nil, 0, errors.New("response is empty")
+	}
+
+	var imageContentByte []byte
+	if respUrl.Data[0].B64JSON != "" {
+		imageContentByte, err = base64.StdEncoding.DecodeString(respUrl.Data[0].B64JSON)
+		if err != nil {
+			logger.ErrorCtx(ctx, "decode image error", "err", err)
+			return nil, 0, err
+		}
+	} else {
+		imageContentByte, err = utils.DownloadFile(respUrl.Data[0].URL)
+		if err != nil {
+			logger.ErrorCtx(ctx, "download image error", "err", err)
+			return nil, 0, err
+		}
+	}
+
+	return imageContentByte, respUrl.Usage.TotalTokens, nil
+}
+
+func GenerateOpenAIText(ctx context.Context, audioContent []byte) (string, error) {
+
+	start := time.Now()
+	metrics.APIRequestCount.WithLabelValues(param.ModelGPTTranscribe).Inc()
+
+	client := GetOpenAIClient(ctx, "rec")
+
+	req := openai.AudioRequest{
+		Model:    param.ModelGPTTranscribe,
+		FilePath: "voice." + utils.DetectAudioFormat(audioContent),
+		Reader:   bytes.NewReader(audioContent),
+		Format:   "json",
+	}
+
+	resp, err := retryRequest(ctx, func() (openai.AudioResponse, error) {
+		req.Reader = bytes.NewReader(audioContent)
+		return client.CreateTranscription(ctx, req)
+	})
+
+	metrics.APIRequestDuration.WithLabelValues(param.ModelGPTTranscribe).Observe(time.Since(start).Seconds())
+	if err != nil {
+		logger.ErrorCtx(ctx, "CreateTranscription error", "err", err)
+		return "", err
+	}
+
+	return resp.Text, nil
+}
+
+func init() {
+	RegisterRecognizer(param.OpenAi, func(ctx context.Context, audioContent []byte) (string, int, error) {
+		text, err := GenerateOpenAIText(ctx, audioContent)
+		return text, param.AudioTokenUsage, err
+	})
+}
+
+func OpenAITTS(ctx context.Context, content, encoding string) ([]byte, int, int, error) {
+	formatEncoding := encoding
+	if encoding != string(openai.SpeechResponseFormatOpus) && encoding != string(openai.SpeechResponseFormatAac) && encoding != string(openai.SpeechResponseFormatFlac) &&
+		encoding != string(openai.SpeechResponseFormatWav) && encoding != string(openai.SpeechResponseFormatPcm) {
+		formatEncoding = string(openai.SpeechResponseFormatPcm)
+	}
+
+	start := time.Now()
+	model := utils.GetUsingTTSModel(param.OpenAi, db.GetCtxUserInfo(ctx).LLMConfigRaw.TTSModel)
+	metrics.APIRequestCount.WithLabelValues(model).Inc()
+
+	client := GetOpenAIClient(ctx, "")
+
+	resp, err := retryRequest(ctx, func() (openai.RawResponse, error) {
+		return client.CreateSpeech(ctx, openai.CreateSpeechRequest{
+			Model:          openai.SpeechModel(model),
+			Input:          content,
+			Voice:          openai.SpeechVoice(conf.AudioConfInfo.OpenAIVoiceName),
+			ResponseFormat: openai.SpeechResponseFormat(formatEncoding),
+			Speed:          1.0,
+		})
+	})
+	if err != nil {
+		logger.ErrorCtx(ctx, "create speech error", "err", err)
+		return nil, 0, 0, err
+	}
+	metrics.APIRequestDuration.WithLabelValues(model).Observe(time.Since(start).Seconds())
+
+	data, err := io.ReadAll(resp.ReadCloser)
+	if err != nil {
+		logger.ErrorCtx(ctx, "read response error", "err", err)
+		return nil, 0, 0, err
+	}
+
+	if formatEncoding == string(openai.SpeechResponseFormatPcm) {
+		data, err = utils.GetAudioData(encoding, data)
+		if err != nil {
+			logger.ErrorCtx(ctx, "GetAudioData error", "err", err)
+			return nil, 0, 0, err
+		}
+	}
+
+	return data, db.EstimateTokens(content), utils.PCMDuration(len(data), 24000, 1, 16), nil
+}
+
+var openaiEndpoints = map[string]struct {
+	token   func() string
+	baseURL string
+}{
+	param.OpenAi:       {token: func() string { return conf.BaseConfInfo.OpenAIToken }},
+	param.Aliyun:       {token: func() string { return conf.BaseConfInfo.AliyunToken }, baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1"},
+	param.ChatAnyWhere: {token: func() string { return conf.BaseConfInfo.ChatAnyWhereToken }, baseURL: "https://api.chatanywhere.tech/v1"},
+	param.DeepSeek:     {token: func() string { return conf.BaseConfInfo.DeepseekToken }, baseURL: "https://api.deepseek.com/v1"},
+	param.Vol:          {token: func() string { return conf.BaseConfInfo.VolToken }, baseURL: "https://ark.cn-beijing.volces.com/api/v3"},
+	param.Gemini:       {token: func() string { return conf.BaseConfInfo.GeminiToken }, baseURL: "https://generativelanguage.googleapis.com/v1beta/openai"},
+}
+
+func GetOpenAIClient(ctx context.Context, clientType string) *openai.Client {
+	t := param.OpenAi
+	switch clientType {
+	case "txt":
+		t = utils.GetTxtType(db.GetCtxUserInfo(ctx).LLMConfigRaw)
+	case "img":
+		t = utils.GetImgType(db.GetCtxUserInfo(ctx).LLMConfigRaw)
+	case "video":
+		t = utils.GetVideoType(db.GetCtxUserInfo(ctx).LLMConfigRaw)
+	case "rec":
+		t = utils.GetRecType(db.GetCtxUserInfo(ctx).LLMConfigRaw)
+	}
+
+	return GetOpenAIClientForType(t)
+}
+
+func GetOpenAIClientForType(t string) *openai.Client {
+	httpClient := utils.GetLLMProxyClient()
+
+	var token string
+	var specialLLMUrl string
+	if ep, ok := openaiEndpoints[t]; ok {
+		token = ep.token()
+		specialLLMUrl = ep.baseURL
+	}
+
+	openaiConfig := openai.DefaultConfig(token)
+	if specialLLMUrl != "" {
+		openaiConfig.BaseURL = specialLLMUrl
+	}
+
+	if conf.BaseConfInfo.CustomUrl != "" {
+		openaiConfig.BaseURL = conf.BaseConfInfo.CustomUrl
+	}
+	openaiConfig.HTTPClient = httpClient
+	return openai.NewClientWithConfig(openaiConfig)
+}
